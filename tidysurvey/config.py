@@ -73,6 +73,7 @@ class StitchCfg:
     band_width_m: float = 1.0        # the width two flights are mixed over at a seam, in all: half either side of the seam line
     gauge: str = "free"              # "free" = split evenly; "anchored" = pin to the first input
     seam_tripwire_cm: float = 20.0   # hard gate on post-stitch seams
+    tripwire_photo_m: float = 60.0   # with owner_photos: a seam whose whole line is farther than this from every photo position is not checked by that gate
     seams_work: str = ""             # a work folder (local dir or gs://) to measure the seams elsewhere; "" = inline
     seams_local_workers: int = 1     # this machine's own workers on the folder (the floor when no other shows up)
     seams_local_delay_s: float = 0.0 # wait this long before starting them, so faster workers elsewhere go first
@@ -437,6 +438,7 @@ def load(path: str, resolve_auto: bool = True) -> Config:
     cfg.stitch = StitchCfg(band_width_m=s.get("band_width_m", 1.0),
                            gauge=s.get("gauge", "free"),
                            seam_tripwire_cm=s.get("seam_tripwire_cm", 20.0),
+                           tripwire_photo_m=float(s.get("tripwire_photo_m", 60.0)),
                            seams_work=str(s.get("seams_work", "") or ""),
                            seams_local_workers=int(s.get("seams_local_workers", 1)),
                            seams_local_delay_s=float(s.get("seams_local_delay_s", 0.0)),
