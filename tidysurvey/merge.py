@@ -552,6 +552,50 @@ def read_photo_positions(path, out_crs):
     return out
 
 
+def _photo_tree(names, photos):
+    """A search tree over the photo positions of every input (`photos` as seam_merge takes them), or None when no
+    positions are given. A position that is not a number is left out."""
+    from scipy.spatial import cKDTree
+    pts = [np.asarray(photos[nm], np.float64).reshape(-1, 2) for nm in names
+           if photos and photos.get(nm) is not None and len(photos[nm])]
+    pts = np.concatenate(pts) if pts else np.zeros((0, 2))
+    pts = pts[np.isfinite(pts).all(1)]
+    return cKDTree(pts) if len(pts) else None
+
+
+def _line_photo_m(line_c, tr_c, tree):
+    """How far a seam's line is from the nearest photo position, in meters: the smallest, over the line's cells, of
+    the distance from the cell's center to the nearest photo of any input. `line_c` marks the line on the coarse grid
+    (seam_merge's `_adjacency`), `tr_c` is that grid's transform, and `tree` comes from `_photo_tree`. The line is
+    cut to its own rows and columns first, because the grid is large (about 24,000 by 31,000 cells for 21 missions)
+    and a line is thin."""
+    rows = np.flatnonzero(line_c.any(1))
+    sub = line_c[rows[0]:rows[-1] + 1]
+    cols = np.flatnonzero(sub.any(0))
+    ys, xs = np.nonzero(sub[:, cols[0]:cols[-1] + 1])
+    x = tr_c.c + (xs + cols[0] + 0.5) * tr_c.a
+    y = tr_c.f + (ys + rows[0] + 0.5) * tr_c.e
+    return float(tree.query(np.c_[x, y])[0].min())
+
+
+def _seam_log(rec, tripwire_photo_m):
+    """The log lines for one seam of the stage report. A seam whose line is more than `tripwire_photo_m` from every
+    photo position is said to be not checked, in place of the warning that it has no fade: out there both maps are
+    smeared, so neither number says anything about the seam (validate.seam_tripwire). A seam with no `photo_m` (a
+    merge given no photo positions) gets the lines it always did."""
+    lines = [f"    seam {rec['pair']}: {rec['seam_m']:.0f} m, offset median {rec['med_offset_cm']} cm, "
+             f"{rec['over50_m']} m over 50 cm, split misfit {rec['residual_cm']} cm, "
+             f"mix on the line {rec['mix_on_line']}"
+             + (f", nearest photo {rec['photo_m']} m" if rec.get("photo_m") is not None else "")]
+    if tripwire_photo_m is not None and rec.get("photo_m") is not None and rec["photo_m"] > tripwire_photo_m:
+        lines.append(f"    seam {rec['pair']}: its line is more than {tripwire_photo_m:g} m from every photo position "
+                     f"(the nearest is {rec['photo_m']} m away), so it is not checked")
+    elif rec["mix_on_line"] is not None and rec["mix_on_line"] < _MIX_WARN:
+        lines.append(f"    WARNING seam {rec['pair']}: its two flights are not mixed on the seam line "
+                     f"(the smaller share is {rec['mix_on_line']}; 0.5 is half and half), so it has no fade")
+    return lines
+
+
 def photo_owner(names, photos, valid_c, owner_c, tr_c, Wc, Hc, buffer_m=60.0, smooth_m=20.0, step_m=2.0, log=print):
     """The coarse owner by photo positions (Kyle, 2026-11-19; mpg-aerial-pipeline issue 39): each cell goes to the
     input whose photos, each buffered by `buffer_m`, it sits deepest inside, and outside every buffer to the input
@@ -628,7 +672,7 @@ def seam_merge(inputs, out, band_width_m=1.0, gauge="free", res=None, out_crs=No
                workers=None, block=2048, ownership_out=None, report_json=None,
                nspec=None, render_chunk=None, band_names=None, owner_in=None,
                geometry_only=False, seams=None, seams_local_workers=1, seams_local_delay_s=0.0,
-               photos=None, owner_buffer_m=60.0, owner_smooth_m=20.0, log=print):
+               photos=None, owner_buffer_m=60.0, owner_smooth_m=20.0, tripwire_photo_m=60.0, log=print):
     """Merge N overlapping orthomosaics with the seam-walk blend.
 
     band_width_m : the width over which two flights are mixed at a seam, in all: half of it either side of
@@ -659,7 +703,12 @@ def seam_merge(inputs, out, band_width_m=1.0, gauge="free", res=None, out_crs=No
                ownership is by photo positions (photo_owner, with owner_buffer_m and owner_smooth_m) instead of the
                distance rule; where the chosen input has no data the distance rule decides. owner_in, when given
                too, wins: the multispectral stitch reuses the visible stitch's seams. None = the distance rule,
-               as before.
+               as before. Whenever positions are given, with owner_in too, each seam of the report also gets
+               `photo_m`: how far its line is from the nearest photo position of any input, in meters (None with
+               no positions). The seam tripwire does not check a seam farther than its limit from every photo
+               (validate.seam_tripwire). This changes no pixel.
+    tripwire_photo_m : that limit, for the log only: a seam farther than this from every photo position is logged
+               as not checked, in place of the warning that it has no fade.
     geometry_only : stop after the coarse pass and the ownership raster —
                the seams from the alphas alone, no matching, no render.
     seams    : a work folder (a local directory or a gs:// prefix, seamstore.py) to measure
@@ -691,7 +740,8 @@ def seam_merge(inputs, out, band_width_m=1.0, gauge="free", res=None, out_crs=No
     the seam tripwire and the quality report. Each seam also gets `mix_on_line`: the
     smaller of its two flights' shares on the seam line, from the weights the
     composite used (0.5 = half and half; near 0 = one flight alone, so no fade:
-    logged as a warning below 0.3).
+    logged as a warning below 0.3, except at a seam farther than tripwire_photo_m
+    from every photo position, which is logged as not checked).
     """
     t0 = _time.perf_counter()
     names = [n for n, _ in inputs]
@@ -912,7 +962,19 @@ def seam_merge(inputs, out, band_width_m=1.0, gauge="free", res=None, out_crs=No
         adj = (A[:-1, :] & B[1:, :]) | (B[:-1, :] & A[1:, :]); f[:-1, :] |= adj; f[1:, :] |= adj
         return f & cov2_c
 
-    seam_pairs = [(ia, ib) for ia, ib in _combinations(range(N), 2) if _adjacency(ia, ib).any()]
+    # Each seam's distance to the nearest photo position of any input, on its coarse faultline, for the seam tripwire
+    # (validate.seam_tripwire). It is worked out whenever positions are given, whatever decided the ownership (a
+    # recycled ownership too), once per seam and apart from the render, so a resumed render reports the same numbers.
+    tree = _photo_tree(names, photos)
+    seam_pairs, photo_m = [], {}
+    for ia, ib in _combinations(range(N), 2):
+        line_c = _adjacency(ia, ib)
+        if not line_c.any():
+            continue
+        seam_pairs.append((ia, ib))
+        if tree is not None:
+            photo_m[(ia, ib)] = round(_line_photo_m(line_c, tr_c, tree), 1)
+        del line_c
     if not seam_pairs:
         raise RuntimeError("seam_merge: no flight<->flight faultline — nothing to merge")
     log(f"    {len(seam_pairs)} seams: " + ", ".join(f"{names[i]}-{names[j]}" for i, j in seam_pairs)
@@ -1291,14 +1353,11 @@ def seam_merge(inputs, out, band_width_m=1.0, gauge="free", res=None, out_crs=No
                    med_offset_cm=round(float(np.median(off)), 1) if len(off) else None,
                    over50_m=round(float((off > 50).mean()) * seam_m, 1) if len(off) else None,
                    residual_cm=round(float(np.median(rs)), 1) if len(rs) else None,
-                   mix_on_line=round(float(np.median(mix)), 2) if len(mix) else None)
+                   mix_on_line=round(float(np.median(mix)), 2) if len(mix) else None,
+                   photo_m=photo_m.get((i, j)))
         seams.append(rec)
-        log(f"    seam {rec['pair']}: {seam_m:.0f} m, offset median {rec['med_offset_cm']} cm, "
-            f"{rec['over50_m']} m over 50 cm, split misfit {rec['residual_cm']} cm, "
-            f"mix on the line {rec['mix_on_line']}")
-        if rec["mix_on_line"] is not None and rec["mix_on_line"] < _MIX_WARN:
-            log(f"    WARNING seam {rec['pair']}: its two flights are not mixed on the seam line "
-                f"(the smaller share is {rec['mix_on_line']}; 0.5 is half and half), so it has no fade")
+        for line in _seam_log(rec, tripwire_photo_m):
+            log(line)
 
     report = dict(kind="stitch", method="eFOLKI", inputs=names, n_seams=len(seams), seams=seams,
                   rendered_this_run=len(todo), resumed_blocks=base,

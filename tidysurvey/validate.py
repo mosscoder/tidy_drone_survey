@@ -4,6 +4,7 @@ Two kinds, deliberately distinct:
 
   HARD GATES (physical thresholds; a breach stops the run):
     - seam_tripwire            post-stitch seams must line up within max_cm
+                               (seams far from every photo position are not checked)
     - assert_interiors_unchanged  pixels outside the blend band are the owner
                                   source VERBATIM (sampled byte-identity)
 
@@ -205,18 +206,31 @@ def registration_r_cells(ms_path, anchor_path, out_tif, cell_px=128, res=None,
 # --------------------------------------------------------------------------- #
 # hard gates
 # --------------------------------------------------------------------------- #
-def seam_tripwire(stitch_report, max_cm=20.0) -> CheckResult:
+def seam_tripwire(stitch_report, max_cm=20.0, photo_m=60.0) -> CheckResult:
     """HARD GATE: every post-solve seam residual must be <= max_cm. Reads the
     report written by merge.seam_merge (path or dict). A breach should stop
-    the run — the specified fallback is stitch.gauge = "anchored"."""
+    the run — the specified fallback is stitch.gauge = "anchored".
+
+    A seam whose whole line is more than `photo_m` meters from every photo position is not checked (Kyle,
+    2026-12-02; mpg-aerial-pipeline issue 85). Out there the ground was seen only at a slant, both maps are
+    smeared, and the offset between them is a measurement between two smeared margins, not a shift. The report
+    gives each seam's distance as its own `photo_m` (merge.seam_merge, when it is given photo positions). The
+    seams left out are listed under `skipped`, with their misfit and distance. A seam with no `photo_m` (a merge
+    given no photo positions) is checked as before, and `photo_m=None` here checks every seam."""
     rep = stitch_report
     if not isinstance(rep, dict):
         rep = json.loads(Path(stitch_report).read_text())
-    bad = [s for s in rep.get("seams", [])
-           if s.get("residual_cm") is not None and s["residual_cm"] > max_cm]
+    bad, skipped = [], []
+    for s in rep.get("seams", []):
+        if photo_m is not None and s.get("photo_m") is not None and s["photo_m"] > photo_m:
+            skipped.append(s)
+        elif s.get("residual_cm") is not None and s["residual_cm"] > max_cm:
+            bad.append(s)
     return CheckResult(len(bad) == 0, "seam_tripwire", max_cm=max_cm,
                        n_seams=rep.get("n_seams"),
-                       breaches=[{k: s[k] for k in ("pair", "residual_cm")} for s in bad])
+                       breaches=[{k: s[k] for k in ("pair", "residual_cm")} for s in bad],
+                       photo_m=photo_m,
+                       skipped=[{k: s.get(k) for k in ("pair", "residual_cm", "photo_m")} for s in skipped])
 
 
 def assert_interiors_unchanged(inputs, mosaic, ownership, band_width_m=1.0,

@@ -183,8 +183,11 @@ def _stitch(cfg, product):
                            seams_local_delay_s=cfg.stitch.seams_local_delay_s,
                            photos=photos, owner_buffer_m=cfg.stitch.owner_buffer_m,
                            owner_smooth_m=cfg.stitch.owner_smooth_m,
+                           tripwire_photo_m=cfg.stitch.tripwire_photo_m,
                            report_json=str(rep_path), log=say)
-    validate.seam_tripwire(rep, max_cm=cfg.stitch.seam_tripwire_cm).assert_ok()
+    # a seam more than tripwire_photo_m from every photo position is not checked (it is listed as skipped)
+    validate.seam_tripwire(rep, max_cm=cfg.stitch.seam_tripwire_cm,
+                           photo_m=cfg.stitch.tripwire_photo_m).assert_ok()
     validate.assert_interiors_unchanged(inputs, str(out), str(ownership),
                                         band_width_m=cfg.stitch.band_width_m,
                                         log=say).assert_ok()
